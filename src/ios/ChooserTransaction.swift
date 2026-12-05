@@ -189,10 +189,13 @@ final class ChooserTransaction {
 		let root = try ChooserFiles.directory(in: cache)
 		let parent = try directory(root.appendingPathComponent(".pending", isDirectory: true))
 		for folder in try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
-			if live.contains(folder.path) { continue }
+			let name = folder.lastPathComponent
+			// Foundation can return a different URL spelling during enumeration.
+			// Build the ownership key with the same parent and directory hint as mkdir.
+			if live.contains(parent.appendingPathComponent(name, isDirectory: true).path) { continue }
 			var matching = false
 			do {
-				guard ChooserFiles.isID(folder.lastPathComponent) else { throw failure() }
+				guard ChooserFiles.isID(name) else { throw failure() }
 				_ = try directory(folder)
 				if let id = id { matching = try ChooserFiles.entryExists(folder.appendingPathComponent(id)) }
 				let journal = folder.appendingPathComponent("journal")
