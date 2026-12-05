@@ -22,6 +22,7 @@ final class ChooserRequest {
 	final Mode mode;
 	final boolean multiple;
 	final boolean localOnly;
+	boolean acknowledge;
 	final long limit;
 	final long maxFiles;
 	final long maxTotalSize;

@@ -13,9 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -38,9 +36,7 @@ final class ChooserTransaction implements Closeable {
 		public boolean move(File from, File to) { return from.renameTo(to); }
 		public boolean delete(File file) { return file.delete(); }
 	};
-	private static final Set<String> initialized = new HashSet<>();
 	private static final Set<String> live = new HashSet<>();
-	private static final Map<File, ChooserTransaction> failedRollbacks = new HashMap<>();
 	private static final Logger LOG = Logger.getLogger("Chooser");
 	private static final class Entry {
 		final String id;
@@ -61,13 +57,7 @@ final class ChooserTransaction implements Closeable {
 	}
 
 	static void ensureRecovered(File cache) throws IOException {
-		synchronized (ChooserTransaction.class) {
-			File root = ChooserFiles.directory(cache);
-			if (!initialized.contains(root.getPath())) {
-				recover(cache, FILES);
-				initialized.add(root.getPath());
-			}
-		}
+		recover(cache, FILES);
 	}
 
 	ChooserTransaction(File cache, Operations operations) throws IOException {
@@ -124,13 +114,12 @@ final class ChooserTransaction implements Closeable {
 			entry.promoting = true;
 		}
 		// One atomic intent record covers the batch; source absence proves promotion.
-		save(false);
+		saveIntent();
 		for (Entry entry : entries) {
 			checkCanceled(canceled);
 			if (!operations.move(new File(staging, entry.id), new File(root, entry.id))) throw failure();
 		}
 		checkCanceled(canceled);
-		save(true);
 		committed = true;
 	}
 
@@ -146,17 +135,18 @@ final class ChooserTransaction implements Closeable {
 			try (RandomAccessFile lock = lockFile(parent); FileLock ignored = lock.getChannel().lock()) {
 				if (ChooserFiles.entryExists(staging)) {
 					if (!delivered || !committed) {
-						save(false);
+						// The promotion intent was saved before any move. Rollback must
+						// also work when the failed copy has used all available space.
 						rollback(root, staging, entries, operations);
+						removeStaging(staging, operations);
+					} else {
+						claim();
+						try { removeStaging(staging, operations); }
+						catch (IOException error) { diagnostic(); }
 					}
-					removeStaging(staging, operations);
 				}
+				else if (delivered && committed) throw failure();
 				settled = true;
-				for (Entry entry : entries) failedRollbacks.remove(new File(root, entry.id), this);
-			}
-			catch (IOException error) {
-				if (!delivered) for (Entry entry : entries) failedRollbacks.put(new File(root, entry.id), this);
-				throw error;
 			}
 			finally {
 				close();
@@ -172,12 +162,8 @@ final class ChooserTransaction implements Closeable {
 	}
 
 	static void release(File cache, String id) throws IOException {
-		ensureRecovered(cache);
-		ChooserTransaction transaction;
-		synchronized (ChooserTransaction.class) {
-			transaction = failedRollbacks.get(new File(ChooserFiles.directory(cache), id));
-		}
-		if (transaction != null) transaction.finishChecked(false);
+		if (!ChooserFiles.isId(id)) throw new ChooserError(ChooserError.Code.INVALID_ARGUMENT, "Expected a managed file id.");
+		recover(cache, FILES, id);
 		ChooserFiles.release(cache, id);
 	}
 
@@ -187,8 +173,8 @@ final class ChooserTransaction implements Closeable {
 		return ids;
 	}
 
-	private void save(boolean complete) throws IOException {
-		StringBuilder journal = new StringBuilder("chooser-1\n").append(complete ? "committed\n" : "pending\n");
+	private void saveIntent() throws IOException {
+		StringBuilder journal = new StringBuilder("chooser-1\npending\n");
 		for (Entry entry : entries) journal.append(entry.promoting ? "p:" : "s:").append(entry.id).append('\n');
 		File temp = new File(staging, "journal.tmp");
 		if (ChooserFiles.entryExists(temp)) regular(temp);
@@ -201,50 +187,78 @@ final class ChooserTransaction implements Closeable {
 		if (!operations.move(temp, journalFile)) throw failure();
 	}
 
+	private void claim() throws IOException {
+		File claimed = new File(staging, "journal.claimed");
+		if (ChooserFiles.entryExists(claimed) ||
+			!operations.move(regular(new File(staging, "journal")), claimed)) throw failure();
+	}
+
 	/** Only abandoned transactions are eligible for recovery. */
-	static synchronized void recover(File cache, Operations operations) throws IOException {
+	static void recover(File cache, Operations operations) throws IOException {
+		recover(cache, operations, null);
+	}
+
+	private static synchronized void recover(File cache, Operations operations, String id) throws IOException {
 		File root = ChooserFiles.directory(cache);
 		File parent = directory(new File(root, ".pending"));
 		try (RandomAccessFile lock = lockFile(parent); FileLock ignored = lock.getChannel().lock()) {
-			recoverFolders(root, parent, operations);
+			recoverFolders(root, parent, operations, id);
 		}
 	}
 
-	private static void recoverFolders(File root, File parent, Operations operations) throws IOException {
+	private static void recoverFolders(File root, File parent, Operations operations, String id) throws IOException {
 		File[] children = parent.listFiles();
 		if (children == null) throw failure();
 		for (File folder : children) {
 			if (folder.getName().equals(".lock") || live.contains(folder.getPath())) continue;
+			boolean matching = false;
 			try {
 				if (!ChooserFiles.isId(folder.getName())) throw failure();
-				directory(folder);
+				if (!folder.isDirectory() || !folder.getCanonicalFile().equals(folder.getAbsoluteFile())) throw failure();
+				matching = id != null && ChooserFiles.entryExists(new File(folder, id));
 				try (RandomAccessFile owner = lockFile(folder); FileLock held = owner.getChannel().tryLock()) {
-				if (held == null) continue;
-				List<Entry> entries = new ArrayList<>();
-				boolean complete = false;
-				File journal = new File(folder, "journal");
-				if (journal.exists()) {
-					regular(journal);
-					try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(journal), StandardCharsets.US_ASCII))) {
-						if (!"chooser-1".equals(record(reader))) throw failure();
-						String phase = record(reader);
-						if (!"pending".equals(phase) && !"committed".equals(phase)) throw failure();
-						complete = "committed".equals(phase);
-						Set<String> ids = new HashSet<>();
-						String line;
-						while ((line = record(reader)) != null) {
-							if (!(line.startsWith("s:") || line.startsWith("p:"))) throw failure();
-							String id = line.substring(2);
-							if (!ChooserFiles.isId(id) || !ids.add(id)) throw failure();
-							entries.add(new Entry(id, line.startsWith("p:")));
-						}
+					if (held == null) {
+						if (matching) throw failure();
+						continue;
 					}
-				}
-				if (!complete) rollback(root, folder, entries, operations);
-				removeStaging(folder, operations);
+					List<Entry> entries = new ArrayList<>();
+					boolean complete = readJournal(folder, entries);
+					matching = matching || (id != null && entries.stream().anyMatch(entry -> entry.id.equals(id)));
+					if (id != null && !matching) continue;
+					if (!complete) rollback(root, folder, entries, operations);
+					removeStaging(folder, operations);
 				}
 			}
-			catch (IOException error) { diagnostic(); }
+			catch (IOException error) {
+				if (matching) throw error;
+				diagnostic();
+			}
+		}
+	}
+
+	private static boolean readJournal(File folder, List<Entry> entries) throws IOException {
+		File journal = new File(folder, "journal");
+		File claimed = new File(folder, "journal.claimed");
+		if (ChooserFiles.entryExists(claimed)) {
+			regular(claimed);
+			if (ChooserFiles.entryExists(journal)) throw failure();
+			return true;
+		}
+		if (!ChooserFiles.entryExists(journal)) return false;
+		regular(journal);
+		try (BufferedReader reader = new BufferedReader(new InputStreamReader(new FileInputStream(journal), StandardCharsets.US_ASCII))) {
+			if (!"chooser-1".equals(record(reader))) throw failure();
+			String phase = record(reader);
+			if (!"pending".equals(phase) && !"committed".equals(phase)) throw failure();
+			Set<String> ids = new HashSet<>();
+			String line;
+			while ((line = record(reader)) != null) {
+				if (!(line.startsWith("s:") || line.startsWith("p:"))) throw failure();
+				String id = line.substring(2);
+				if (!ChooserFiles.isId(id) || !ids.add(id)) throw failure();
+				entries.add(new Entry(id, line.startsWith("p:")));
+			}
+			return "committed".equals(phase);
 		}
 	}
 
@@ -282,12 +296,15 @@ final class ChooserTransaction implements Closeable {
 		if (files == null) throw failure();
 		// Validate the complete flat directory before deleting any journal evidence.
 		for (File file : files) {
-			if (!ChooserFiles.isId(file.getName()) && !file.getName().equals("journal") && !file.getName().equals("journal.tmp") && !file.getName().equals(".lock")) throw failure();
+			String name = file.getName();
+			if (!ChooserFiles.isId(name) && !name.equals("journal") && !name.equals("journal.tmp") &&
+				!name.equals("journal.claimed") && !name.equals(".lock")) throw failure();
 			regular(file);
 		}
 		for (File file : files) if (ChooserFiles.isId(file.getName())) removeRegular(file, operations);
 		removeRegular(new File(folder, "journal.tmp"), operations);
 		removeRegular(new File(folder, "journal"), operations);
+		removeRegular(new File(folder, "journal.claimed"), operations);
 		removeRegular(new File(folder, ".lock"), operations);
 		if (!operations.delete(folder)) throw failure();
 	}

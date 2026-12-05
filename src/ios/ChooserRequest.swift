@@ -10,6 +10,7 @@ final class ChooserRequest {
 	let reply: ChooserReply
 	let id: String
 	let source: String
+	let acknowledge: Bool
 	let mediaTypes: [String]
 	let accept: String
 	let mode: ChooserReadMode
@@ -32,9 +33,10 @@ final class ChooserRequest {
 	private var coordinator: NSFileCoordinator?
 	private var resource: ChooserTransaction?
 
-	init(callback: String, accept: String, mode: ChooserReadMode, multiple: Bool, limit: Int64, maxFiles: Int64 = 0, maxTotalSize: Int64 = 0, worker: ChooserWork? = nil, id: String? = nil, source: String = "documents", mediaTypes: [String] = ["image", "video"], reply: @escaping ChooserReply = { _, _ in false }) {
+	init(callback: String, accept: String, mode: ChooserReadMode, multiple: Bool, limit: Int64, maxFiles: Int64 = 0, maxTotalSize: Int64 = 0, worker: ChooserWork? = nil, id: String? = nil, source: String = "documents", mediaTypes: [String] = ["image", "video"], acknowledge: Bool = false, reply: @escaping ChooserReply = { _, _ in false }) {
 		self.id = id ?? callback
 		self.source = source
+		self.acknowledge = mode == .copy && acknowledge
 		self.mediaTypes = mediaTypes
 		self.worker = worker
 		self.callback = callback

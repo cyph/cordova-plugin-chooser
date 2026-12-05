@@ -9,6 +9,7 @@ RC2 changes the file API introduced by the transitional RC1. Managed files are n
 ### API and file handling
 
 - Released handles and aliases report `FILE_RELEASED` on read. A saved reference to an already released or evicted file reports `FILE_UNAVAILABLE` on restore.
+- Native cache recovery removes interrupted selections and lets callers retry failed cleanup by file ID after an app restart. Temporary iOS photo imports are cleaned up when their readers finish or on restart.
 
 - `getFile` and `getFiles` return managed handles with temporary URIs and methods for whole-file, range, and streaming reads. These replace RC1's `getFileUri` and `getFilesUri` methods.
 - Added `withFile` and `withFiles` for scoped cleanup, `restoreFile` for saved references, and `releaseFiles` for batch release. Handles for the same ID share ownership. Release stops unfinished streams, waits for started reads, and leaves the original selection untouched.
@@ -20,6 +21,7 @@ RC2 changes the file API introduced by the transitional RC1. Managed files are n
 ### Platforms and verification
 
 - Added native Capacitor 8 integration on Android and iOS and a web picker through the typed `cordova-plugin-chooser/capacitor` import. Capacitor users upgrading from the Cordova compatibility bridge should switch to the import. Cordova uses the existing global.
+- CommonJS and ESM Capacitor imports share the same Chooser registration and preserve plugins already registered by the app.
 - Added image and video library selection using iOS PHPicker and Android Photo Picker, with an Android document-picker fallback. Cordova Browser uses a filtered file input. Picker and provider behavior varies by platform.
 - Raised the plugin's iOS minimum to 15 and added deployment-target validation to Cordova preparation. The bundled declarations require TypeScript 5.7 or later.
 - Fixed iOS request-finalization and stale-callback races during cancellation and dismissal. Metadata selection retains RC1's iOS import behavior. The separate intermittent [Files selection issue](docs/KNOWN-ISSUES.md) remains unresolved.

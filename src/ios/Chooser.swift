@@ -38,6 +38,11 @@ final class ChooserEngine: NSObject {
 
 	init(presenter: @escaping () -> UIViewController?) {
 		self.presenter = presenter
+		super.init()
+		ChooserWork.dispatch(on: ChooserTransaction.housekeeping) {
+			do { try ChooserTransaction.recover(in: Self.cacheDirectory()) }
+			catch { NSLog("Chooser could not recover the private cache at startup.") }
+		}
 	}
 	#if compiler(>=5.9)
 	@MainActor
@@ -51,6 +56,10 @@ final class ChooserEngine: NSObject {
 	@MainActor
 	#endif
 	private var generation: UInt64 = 0
+	#if compiler(>=5.9)
+	@MainActor
+	#endif
+	private var pendingClaims: [String: ChooserTransaction] = [:]
 	let resources = ChooserResources(cache: ChooserEngine.cacheDirectory)
 
 	func pick(command: ChooserCommand) {
@@ -79,9 +88,11 @@ final class ChooserEngine: NSObject {
 					mediaTypes = types
 				} else { mediaTypes = [] }
 				let normalized = accept.lowercased().components(separatedBy: .whitespacesAndNewlines).joined()
+				let acknowledge = try options["acknowledge"].map { try Self.boolean($0) } ?? false
 				let request = ChooserRequest(callback: command.callbackId, accept: normalized.isEmpty ? "*/*" : normalized,
 					mode: mode, multiple: multiple, limit: limit, maxFiles: maxFiles, maxTotalSize: maxTotalSize,
-					worker: ChooserWork.reserve(), id: id, source: source, mediaTypes: mediaTypes, reply: command.reply)
+					worker: ChooserWork.reserve(), id: id, source: source, mediaTypes: mediaTypes,
+					acknowledge: acknowledge, reply: command.reply)
 				plugin.begin(request)
 			} catch { plugin.sendFailure(error, callback: command.reply, fallback: .invalidArgument) }
 		}
@@ -141,6 +152,35 @@ final class ChooserEngine: NSObject {
 
 	func releaseFile(command: ChooserCommand) {
 		resourceCommand(command, releasing: true)
+	}
+
+	func settlePick(command: ChooserCommand) {
+		let reference = ChooserMainReference((self, command))
+		ChooserMain.run {
+			let (plugin, command) = reference.value
+			do {
+				guard command.arguments.count == 2, let id = command.arguments[0] as? String else {
+					throw ChooserFailure(code: .invalidArgument, detail: "Expected a request id and claim decision.")
+				}
+				let claim = try Self.boolean(command.arguments[1])
+				guard let transaction = plugin.pendingClaims.removeValue(forKey: id) else {
+					if claim { throw ChooserFailure(code: .fileUnavailable, detail: "The pending selection is unavailable.") }
+					_ = command.reply([String: Any](), false)
+					return
+				}
+				plugin.settle(transaction, claim: claim, owner: plugin.generation, callback: command.reply)
+			} catch { plugin.sendFailure(error, callback: command.reply) }
+		}
+	}
+
+	private func settle(_ transaction: ChooserTransaction, claim: Bool, owner: UInt64, callback: @escaping ChooserReply) {
+		ChooserWork.dispatch(on: ChooserTransaction.housekeeping) {
+			let outcome = Result<[String: Any], Error> {
+				try transaction.finishChecked(delivered: claim)
+				return [:]
+			}
+			self.resourceResult(outcome, owner: owner, callback: callback, fallback: claim ? .cacheFailed : .releaseFailed)
+		}
 	}
 
 	private func resourceCommand(_ command: ChooserCommand, releasing: Bool) {
@@ -296,9 +336,7 @@ final class ChooserEngine: NSObject {
 				}
 				let values = try produce()
 				try request.checkCanceled()
-				if request.mode == .data {
-					try request.transaction?.prepareTemporary()
-				} else {
+				if request.mode == .copy {
 					try request.transaction?.commit(canceled: { request.canceled })
 				}
 				result = .success(request.multiple ? values as Any : values[0] as Any)
@@ -365,6 +403,7 @@ final class ChooserEngine: NSObject {
 		file["uri"] = try transaction.destination(for: destination).absoluteString
 		file["id"] = destination.lastPathComponent
 		file["size"] = count
+		if request.acknowledge { file["awaitingClaim"] = true }
 		return file
 	}
 
@@ -391,15 +430,26 @@ final class ChooserEngine: NSObject {
 					let id = staged.lastPathComponent
 					_ = try self.copyBytes(from: url, to: staged, budget: request.importBudget, request: request)
 					try request.checkCanceled()
-					let source = ChooserSource(url: staged, budget: request.budget, cleanup: { try transaction.releaseTemporary(id) })
-					_ = try self.resources.register(source, id: id)
-					request.trackSource(id, in: self.resources)
 					var file = metadata
 					file["id"] = id; file["kind"] = "source"
 					return file
 				}
 			}
 			values.append(value)
+		}
+		if request.mode == .data, let transaction = request.transaction {
+			try transaction.prepareTemporary()
+			// Reset can release published sources. Publish them only after the
+			// last write and journal operation have finished.
+			for value in values {
+				try request.checkCanceled()
+				guard let id = value["id"] as? String else { throw ChooserFailure(code: .cacheFailed, detail: "Missing photo import identifier.") }
+				let source = ChooserSource(url: transaction.staging.appendingPathComponent(id), budget: request.budget, cleanup: {
+					try transaction.releaseTemporary(id)
+				})
+				_ = try self.resources.register(source, id: id)
+				request.trackSource(id, in: self.resources)
+			}
 		}
 		return values
 	}
@@ -429,7 +479,14 @@ final class ChooserEngine: NSObject {
 				do {
 					let bytes = try JSONSerialization.data(withJSONObject: object)
 					guard let message = String(data: bytes, encoding: .utf8) else { throw ChooserFailure(code: .readFailed, detail: "Cannot serialize selection.") }
+					if request.acknowledge, let transaction = request.transaction {
+						self.pendingClaims[request.id] = transaction
+					}
 					delivered = request.reply(message, false)
+					if request.acknowledge {
+						if delivered { return }
+						self.pendingClaims.removeValue(forKey: request.id)
+					}
 				} catch { self.sendFailure(error, callback: request.reply) }
 			case .failure(let error): self.sendFailure(error, callback: request.reply)
 			}
@@ -520,6 +577,10 @@ final class ChooserEngine: NSObject {
 		ChooserMain.run {
 			let plugin = reference.value
 			plugin.generation &+= 1
+			for transaction in plugin.pendingClaims.values {
+				ChooserWork.dispatch(on: ChooserTransaction.housekeeping) { transaction.finish(delivered: false) }
+			}
+			plugin.pendingClaims.removeAll()
 			let abandoned = plugin.active
 			let phase = abandoned?.state
 			abandoned?.cancel()

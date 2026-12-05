@@ -671,6 +671,8 @@ function createChooser(exec) {
             throw invalid('Unknown picker source.');
         var wire = { requestId: 'chooser-' + requestPrefix + '-' + (++requestSequence), source: source, accept: '*/*', mode: mode, multiple: multiple,
             localOnly: false, maxFileSize: 0, maxTotalSize: 0, maxFiles: 0 };
+        if (mode === 'copy')
+            wire.acknowledge = true;
         if (source === 'photos') {
             if (own(options, 'accept') || own(options, 'preferLocal'))
                 throw invalid('Photo selection accepts mediaTypes instead of document options.');
@@ -757,6 +759,9 @@ function createChooser(exec) {
                         throw new ChooserError('PICKER_FAILED', 'Invalid picker response.', { cause: error });
                     }
                     var ids = resultIds(raw);
+                    var first = multiple && Array.isArray(raw) ? raw[0] : raw;
+                    var needsClaim = mode === 'copy' && record(first) && first.awaitingClaim === true;
+                    var claimed = false;
                     try {
                         if (aborted)
                             throw new CancellationError('signal', { cause: (_a = options.signal) === null || _a === void 0 ? void 0 : _a.reason });
@@ -803,10 +808,18 @@ function createChooser(exec) {
                             }
                             return cleanupOutcome(ids, { status: 'fulfilled', value: multiple ? output : output[0] });
                         }
+                        if (needsClaim) {
+                            await bridge('settlePick', [request, true], 'CACHE_FAILED');
+                            claimed = true;
+                        }
                         checkSignal(options.signal);
                         return multiple ? files : files[0];
                     }
                     catch (error) {
+                        if (needsClaim && !claimed) {
+                            // A failed discard can still be retried by the individual IDs.
+                            await bridge('settlePick', [request, false], 'RELEASE_FAILED').catch(() => { });
+                        }
                         return cleanupOutcome(ids, { status: 'rejected', reason: error });
                     }
                 }).then(function (result) {

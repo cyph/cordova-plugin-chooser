@@ -7,11 +7,9 @@ final class ChooserTransaction {
 	// Every access is protected by initialization; NSLock supplies the isolation
 	// which Swift's actor checker cannot infer for this legacy synchronous API.
 	#if compiler(>=5.10)
-	nonisolated(unsafe) private static var initialized = Set<String>()
-	nonisolated(unsafe) private static var failedRollbacks: [URL: ChooserTransaction] = [:]
+	nonisolated(unsafe) private static var live = Set<String>()
 	#else
-	private static var initialized = Set<String>()
-	private static var failedRollbacks: [URL: ChooserTransaction] = [:]
+	private static var live = Set<String>()
 	#endif
 	struct Operations {
 		var move: (URL, URL) throws -> Void
@@ -33,22 +31,14 @@ final class ChooserTransaction {
 	private let cleanup = NSLock()
 
 	static func begin(in cache: URL) throws -> ChooserTransaction {
-		try ensureRecovered(in: cache)
+		try recover(in: cache)
 		return try ChooserTransaction(cache: cache)
-	}
-
-	private static func ensureRecovered(in cache: URL) throws {
-		initialization.lock(); defer { initialization.unlock() }
-		let root = try ChooserFiles.directory(in: cache)
-		if !initialized.contains(root.path) {
-			try recover(in: cache)
-			initialized.insert(root.path)
-		}
 	}
 
 	init(cache: URL, operations: Operations = .files) throws {
 		self.root = try ChooserFiles.directory(in: cache)
 		self.operations = operations
+		Self.initialization.lock(); defer { Self.initialization.unlock() }
 		let parent = try Self.directory(root.appendingPathComponent(".pending", isDirectory: true))
 		var allocated: URL?
 		for _ in 0..<10 {
@@ -61,9 +51,19 @@ final class ChooserTransaction {
 		}
 		guard let folder = allocated else { throw Self.failure() }
 		staging = folder
+		Self.live.insert(folder.path)
+	}
+
+	deinit { abandon() }
+
+	// Called after ownership ends and by the crash-recovery fixtures.
+	func abandon() {
+		Self.initialization.lock(); defer { Self.initialization.unlock() }
+		Self.live.remove(staging.path)
 	}
 
 	func create() throws -> URL {
+		cleanup.lock(); defer { cleanup.unlock() }
 		guard !committed, !settled else { throw Self.failure() }
 		let file = try ChooserFiles.createFile(in: staging)
 		guard !FileManager.default.fileExists(atPath: root.appendingPathComponent(file.lastPathComponent).path) else {
@@ -81,6 +81,7 @@ final class ChooserTransaction {
 	}
 
 	func commit(canceled: () -> Bool = { false }) throws {
+		cleanup.lock(); defer { cleanup.unlock() }
 		guard !committed, !settled else { throw Self.failure() }
 		let existing = Set(try FileManager.default.contentsOfDirectory(atPath: root.path))
 		for index in entries.indices {
@@ -92,19 +93,25 @@ final class ChooserTransaction {
 			guard !existing.contains(entries[index].id) else { throw Self.failure() }
 			entries[index].promoting = true
 		}
-		try save(committed: false)
+		try saveIntent()
 		for entry in entries {
 			try Self.checkCanceled(canceled)
 			try operations.move(staging.appendingPathComponent(entry.id), root.appendingPathComponent(entry.id))
 		}
 		try Self.checkCanceled(canceled)
-		try save(committed: true)
 		committed = true
 	}
 
-	var fileIDs: [String] { return entries.map { $0.id } }
+	var fileIDs: [String] {
+		cleanup.lock(); defer { cleanup.unlock() }
+		return entries.map { $0.id }
+	}
 
-	func prepareTemporary() throws { try save(committed: false) }
+	func prepareTemporary() throws {
+		cleanup.lock(); defer { cleanup.unlock() }
+		guard !settled else { throw Self.failure() }
+		try saveIntent()
+	}
 
 	func releaseTemporary(_ id: String) throws {
 		cleanup.lock(); defer { cleanup.unlock() }
@@ -114,17 +121,16 @@ final class ChooserTransaction {
 		if remaining.isEmpty {
 			try Self.removeStaging(staging, operations: operations)
 			settled = true
+			abandon()
 		}
 		entries = remaining
 	}
 
 	static func release(in cache: URL, id: String) throws {
-		try ensureRecovered(in: cache)
-		let key = try ChooserFiles.directory(in: cache).appendingPathComponent(id)
-		initialization.lock()
-		let transaction = failedRollbacks[key]
-		initialization.unlock()
-		try transaction?.finishChecked(delivered: false)
+		guard ChooserFiles.isID(id) else {
+			throw ChooserFailure(code: .invalidArgument, detail: "Expected a managed file id.")
+		}
+		try recover(in: cache, id: id)
 		try ChooserFiles.release(in: cache, id: id)
 	}
 
@@ -136,30 +142,30 @@ final class ChooserTransaction {
 	func finishChecked(delivered: Bool) throws {
 		cleanup.lock(); defer { cleanup.unlock() }
 		guard !settled else { return }
-		do {
+		defer { abandon() }
+		if try ChooserFiles.entryExists(staging) {
 			if !delivered || !committed {
-				do { try save(committed: false) }
-				catch { Self.diagnostic() }
+				// The promotion intent already exists if any file was moved.
+				// A failed copy must be removable even on a full filesystem.
 				try Self.rollback(root: root, folder: staging, entries: entries, operations: operations)
+				try Self.removeStaging(staging, operations: operations)
+			} else {
+				let journal = staging.appendingPathComponent("journal")
+				let claimed = staging.appendingPathComponent("journal.claimed")
+				try Self.regular(journal)
+				guard try !ChooserFiles.entryExists(claimed) else { throw Self.failure() }
+				try Self.rename(journal, to: claimed)
+				do { try Self.removeStaging(staging, operations: operations) }
+				catch { Self.diagnostic() }
 			}
-			try Self.removeStaging(staging, operations: operations)
-			settled = true
-		} catch {
-			if !delivered { recordRollbackFailure() }
-			throw error
+		} else if delivered && committed {
+			throw Self.failure()
 		}
-		Self.initialization.lock()
-		for entry in entries { Self.failedRollbacks.removeValue(forKey: root.appendingPathComponent(entry.id)) }
-		Self.initialization.unlock()
+		settled = true
 	}
 
-	private func recordRollbackFailure() {
-		Self.initialization.lock(); defer { Self.initialization.unlock() }
-		for entry in entries { Self.failedRollbacks[root.appendingPathComponent(entry.id)] = self }
-	}
-
-	private func save(committed: Bool) throws {
-		let journal = "chooser-1\n" + (committed ? "committed\n" : "pending\n") +
+	private func saveIntent() throws {
+		let journal = "chooser-1\npending\n" +
 			entries.map { ($0.promoting ? "p:" : "s:") + $0.id + "\n" }.joined()
 		let file = staging.appendingPathComponent("journal")
 		let temp = staging.appendingPathComponent("journal.tmp")
@@ -169,22 +175,36 @@ final class ChooserTransaction {
 		if try ChooserFiles.entryExists(temp) { try Self.regular(temp) }
 		try Data(journal.utf8).write(to: temp)
 		// A fixed temporary name is recoverable even if the process dies during a write.
-		let result = temp.path.withCString { from in file.path.withCString { to in Darwin.rename(from, to) } }
-		guard result == 0 else { throw Self.failure() }
+		try Self.rename(temp, to: file)
 	}
 
-	/** Call before starting transactions, never while another process is writing this cache. */
-	static func recover(in cache: URL, operations: Operations = .files) throws {
+	private static func rename(_ source: URL, to destination: URL) throws {
+		let result = source.path.withCString { from in destination.path.withCString { to in Darwin.rename(from, to) } }
+		guard result == 0 else { throw failure() }
+	}
+
+	/** Only clean abandoned work. The iOS app cache is private to the process's app. */
+	static func recover(in cache: URL, operations: Operations = .files, id: String? = nil) throws {
+		initialization.lock(); defer { initialization.unlock() }
 		let root = try ChooserFiles.directory(in: cache)
 		let parent = try directory(root.appendingPathComponent(".pending", isDirectory: true))
 		for folder in try FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+			if live.contains(folder.path) { continue }
+			var matching = false
 			do {
 				guard ChooserFiles.isID(folder.lastPathComponent) else { throw failure() }
 				_ = try directory(folder)
+				if let id = id { matching = try ChooserFiles.entryExists(folder.appendingPathComponent(id)) }
 				let journal = folder.appendingPathComponent("journal")
+				let claimed = folder.appendingPathComponent("journal.claimed")
 				var entries: [Entry] = []
-				var committed = false
-				if FileManager.default.fileExists(atPath: journal.path) {
+				var committed = try ChooserFiles.entryExists(claimed)
+				let hasJournal = try ChooserFiles.entryExists(journal)
+				if committed {
+					try regular(claimed)
+					guard !hasJournal else { throw failure() }
+				}
+				if hasJournal {
 					try regular(journal)
 					let lines = try records(journal)
 					guard lines.count >= 2, lines[0] == "chooser-1", ["pending", "committed"].contains(lines[1]) else { throw failure() }
@@ -197,10 +217,17 @@ final class ChooserTransaction {
 						entries.append(Entry(id: id, promoting: line.hasPrefix("p:")))
 					}
 				}
+				if let id = id {
+					matching = matching || entries.contains(where: { $0.id == id })
+					if !matching { continue }
+				}
 				if !committed { try rollback(root: root, folder: folder, entries: entries, operations: operations) }
 				try removeStaging(folder, operations: operations)
 			}
-			catch { diagnostic() }
+			catch {
+				if matching { throw error }
+				diagnostic()
+			}
 		}
 	}
 
@@ -243,12 +270,14 @@ final class ChooserTransaction {
 	private static func removeStaging(_ folder: URL, operations: Operations) throws {
 		let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
 		for file in files {
-			guard ChooserFiles.isID(file.lastPathComponent) || ["journal", "journal.tmp"].contains(file.lastPathComponent) else { throw failure() }
+			guard ChooserFiles.isID(file.lastPathComponent) ||
+				["journal", "journal.tmp", "journal.claimed"].contains(file.lastPathComponent) else { throw failure() }
 			try regular(file)
 		}
 		for file in files where !file.lastPathComponent.hasPrefix("journal") { try removeRegular(file, operations: operations) }
 		try removeRegular(folder.appendingPathComponent("journal.tmp"), operations: operations)
 		try removeRegular(folder.appendingPathComponent("journal"), operations: operations)
+		try removeRegular(folder.appendingPathComponent("journal.claimed"), operations: operations)
 		try operations.remove(folder)
 	}
 	private static func removeRegular(_ file: URL, operations: Operations) throws {

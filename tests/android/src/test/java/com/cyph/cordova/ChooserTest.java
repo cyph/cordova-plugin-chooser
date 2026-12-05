@@ -215,6 +215,26 @@ public class ChooserTest {
 			.put("maxFileSize", 0).put("maxFiles", 0).put("maxTotalSize", 0);
 	}
 
+	@Test public void pendingManagedCopiesAreKeptOnlyAfterClaim() throws Exception {
+		for (boolean claim : new boolean[]{false, true}) {
+			JSONObject options = options("*/*", "copy", false).put("acknowledge", true);
+			Recorded pick = new Recorded("copy");
+			plugin.execute("pick", new JSONArray().put(options), pick);
+			drain();
+			plugin.onActivityResult(code, Activity.RESULT_OK, new Intent().setData(URI));
+			drain();
+			JSONObject value = object(pick);
+			assertTrue(value.getBoolean("awaitingClaim"));
+			File copy = new File(Uri.parse(value.getString("uri")).getPath());
+			assertTrue(copy.isFile());
+			Recorded settled = new Recorded("settled");
+			plugin.execute("settlePick", new JSONArray().put(options.getString("requestId")).put(claim), settled);
+			drain();
+			assertEquals(PluginResult.Status.OK.ordinal(), settled.only().getStatus());
+			assertEquals(claim, copy.isFile());
+		}
+	}
+
 	private String errorCode(Recorded callback) throws Exception {
 		assertEquals(PluginResult.Status.ERROR.ordinal(), callback.only().getStatus());
 		return new JSONObject(callback.message()).getString("code");

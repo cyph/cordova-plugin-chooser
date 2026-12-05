@@ -23,9 +23,11 @@ import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -67,6 +69,7 @@ final class ChooserEngine {
 	private final Object lock = new Object();
 	private ChooserRequest active;
 	private ChooserRequest pendingPicker;
+	private final Map<String, ChooserTransaction> pendingClaims = new HashMap<>();
 	private int nextRequestCode = 1000;
 	private long generation;
 	private ChooserResources resources;
@@ -85,7 +88,19 @@ final class ChooserEngine {
 		}
 	}
 
+	void recoverCache() {
+		File cache = host.context().getCacheDir();
+		ChooserTransaction.HOUSEKEEPING.execute(() -> {
+			try { ChooserTransaction.ensureRecovered(cache); }
+			catch (IOException error) { android.util.Log.w("Chooser", "Could not recover the private cache at startup."); }
+		});
+	}
+
 	public boolean execute(String action, JSONArray args, Reply callback) {
+		if ("settlePick".equals(action)) {
+			settlePick(args, callback);
+			return true;
+		}
 		if ("readFile".equals(action) || "statFile".equals(action) || "releaseFile".equals(action) || "cancelRead".equals(action)) {
 			resourceAction(action, args, callback);
 			return true;
@@ -125,6 +140,7 @@ final class ChooserEngine {
 				}
 				nextRequestCode = nextRequestCode == 32767 ? 1000 : nextRequestCode + 1;
 				request = new ChooserRequest(callback, accept, mode, options.getBoolean("multiple"), options.getBoolean("localOnly"), limit, maxFiles, maxTotalSize, fixedRequestCode == 0 ? nextRequestCode : fixedRequestCode, requestId, source, mediaTypes);
+				request.acknowledge = mode == ChooserRequest.Mode.COPY && options.optBoolean("acknowledge");
 				active = request;
 				callback.pending();
 			}
@@ -133,6 +149,38 @@ final class ChooserEngine {
 		}
 		catch (Exception error) { callback.send(failure(error, ChooserError.Code.INVALID_ARGUMENT)); }
 		return true;
+	}
+
+	private void settlePick(JSONArray args, Reply callback) {
+		try {
+			if (args.length() != 2 || !(args.get(0) instanceof String) || !(args.get(1) instanceof Boolean)) {
+				throw new JSONException("Expected a request id and claim decision.");
+			}
+			String id = args.getString(0);
+			boolean claim = args.getBoolean(1);
+			final ChooserTransaction transaction;
+			final long owner;
+			synchronized (lock) {
+				transaction = pendingClaims.remove(id);
+				owner = generation;
+			}
+			if (transaction == null) {
+				callback.send(claim ? error(ChooserError.Code.FILE_UNAVAILABLE, "The pending selection is unavailable.") : Response.success(null));
+				return;
+			}
+			ChooserTransaction.HOUSEKEEPING.execute(() -> {
+				Response result;
+				try {
+					transaction.finishChecked(claim);
+					result = Response.success(null);
+				}
+				catch (IOException error) {
+					result = failure(error, claim ? ChooserError.Code.CACHE_FAILED : ChooserError.Code.RELEASE_FAILED);
+				}
+				synchronized (lock) { if (owner == generation) callback.send(result); }
+			});
+		}
+		catch (JSONException error) { callback.send(failure(error, ChooserError.Code.INVALID_ARGUMENT)); }
 	}
 
 	private static String stringOption(JSONObject value, String name) throws JSONException {
@@ -336,6 +384,7 @@ final class ChooserEngine {
 					result.put("uri", Uri.fromFile(request.transaction().destination(file)).toString());
 					result.put("id", file.getName());
 					result.put("size", size);
+					if (request.acknowledge) result.put("awaitingClaim", true);
 				}
 				else if (request.mode == ChooserRequest.Mode.DATA) {
 					CancellationSignal signal = new CancellationSignal();
@@ -374,7 +423,7 @@ final class ChooserEngine {
 				}
 				else finishTerminal(request, Response.failed(original), true);
 			}
-			else request.finishResources(true);
+			else if (!request.acknowledge) request.finishResources(true);
 		}
 	}
 
@@ -459,7 +508,11 @@ final class ChooserEngine {
 	private boolean finishTerminal(ChooserRequest request, Response result, boolean allowCanceled) {
 		synchronized (lock) {
 			if (active != request || !(request.canceled && allowCanceled ? request.completeCanceled() : request.complete())) return false;
+			if (result.error == null && request.acknowledge && request.transaction() != null) {
+				pendingClaims.put(request.requestId, request.transaction());
+			}
 			try { request.callback.send(result); return true; }
+			catch (RuntimeException error) { pendingClaims.remove(request.requestId); throw error; }
 			finally { request.finish(); active = null; }
 		}
 	}
@@ -517,6 +570,7 @@ final class ChooserEngine {
 			active = null;
 			pendingPicker = null;
 			generation++;
+			discardPendingClaims();
 			try {
 				if (state == null) throw new IllegalArgumentException("Missing picker state.");
 				int code = state.getInt("code", 1001);
@@ -547,6 +601,7 @@ final class ChooserEngine {
 		ChooserResources owned;
 		synchronized (lock) {
 			generation++;
+			discardPendingClaims();
 			previous = active;
 			active = null;
 			if (previous != null) previous.canceled = true;
@@ -556,5 +611,13 @@ final class ChooserEngine {
 		if (owned != null) for (String id : owned.sources()) CLEANUP.execute(() -> {
 			try { owned.release(id); } catch (IOException ignored) { /* Explicit release can retry. */ }
 		});
+	}
+
+	// Caller holds the engine lock. Cache work stays off the bridge thread.
+	private void discardPendingClaims() {
+		for (ChooserTransaction transaction : pendingClaims.values()) {
+			ChooserTransaction.HOUSEKEEPING.execute(() -> transaction.finish(false));
+		}
+		pendingClaims.clear();
 	}
 }

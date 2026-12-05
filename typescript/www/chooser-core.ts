@@ -3,14 +3,14 @@ import type chooser = require('../../index');
 type Mode = 'copy' | 'metadata' | 'data';
 type Source = 'documents' | 'photos';
 type Media = 'image' | 'video';
-type WireAction = 'pick' | 'cancelPick' | 'readFile' | 'cancelRead' | 'statFile' | 'releaseFile';
+type WireAction = 'pick' | 'cancelPick' | 'settlePick' | 'readFile' | 'cancelRead' | 'statFile' | 'releaseFile';
 type Callback = (value?: unknown) => void;
 type Exec = (resolve: Callback, reject: Callback, service: 'Chooser', action: WireAction, args: unknown[]) => void;
 type Dictionary = Record<string, unknown>;
 type Decoding = {encoding: string, fatal: boolean};
 type ReadOptions = {maxBytes: number, signal?: AbortSignal, decoding?: Decoding, format?: chooser.DataFormat};
 type RangeOptions = {offset: number, length?: number, signal?: AbortSignal};
-type WireOptions = {requestId: string, source: Source, mediaTypes?: Media[], accept: string, mode: Mode, multiple: boolean, localOnly: boolean, maxFileSize: number, maxTotalSize: number, maxFiles: number};
+type WireOptions = {requestId: string, source: Source, mediaTypes?: Media[], acknowledge?: true, accept: string, mode: Mode, multiple: boolean, localOnly: boolean, maxFileSize: number, maxTotalSize: number, maxFiles: number};
 type Selection = {wire: WireOptions, signal?: AbortSignal, decoding?: Decoding, format?: chooser.DataFormat};
 type StreamState = {queued: Set<(error: unknown) => void>, isStopped: () => boolean, stop: (error?: unknown) => void};
 type Resource = {id: string, kind: 'managed' | 'source', ref?: chooser.FileReference, state: 'active' | 'releasing' | 'released', reads: Set<Promise<void>>, streams: Set<StreamState>, releasePromise?: Promise<void>};
@@ -562,6 +562,7 @@ function createChooser(exec: Exec): typeof chooser {
 		if (source !== 'documents' && source !== 'photos') throw invalid('Unknown picker source.');
 		var wire: WireOptions = {requestId: 'chooser-' + requestPrefix + '-' + (++requestSequence), source: source, accept: '*/*', mode: mode, multiple: multiple,
 			localOnly: false, maxFileSize: 0, maxTotalSize: 0, maxFiles: 0};
+		if (mode === 'copy') wire.acknowledge = true;
 		if (source === 'photos') {
 			if (own(options, 'accept') || own(options, 'preferLocal')) throw invalid('Photo selection accepts mediaTypes instead of document options.');
 			var mediaTypes = options.mediaTypes === undefined ? ['image', 'video'] : options.mediaTypes;
@@ -623,6 +624,9 @@ function createChooser(exec: Exec): typeof chooser {
 					try { raw = parseResponse(response); }
 					catch (error) { throw new ChooserError('PICKER_FAILED', 'Invalid picker response.', {cause: error}); }
 					var ids = resultIds(raw);
+					var first = multiple && Array.isArray(raw) ? raw[0] : raw;
+					var needsClaim = mode === 'copy' && record(first) && first.awaitingClaim === true;
+					var claimed = false;
 					try {
 						if (aborted) throw new CancellationError('signal', {cause: options.signal?.reason});
 						checkSignal(options.signal);
@@ -659,10 +663,18 @@ function createChooser(exec: Exec): typeof chooser {
 							}
 							return cleanupOutcome(ids, {status: 'fulfilled', value: multiple ? output : output[0]});
 						}
+						if (needsClaim) {
+							await bridge('settlePick', [request, true], 'CACHE_FAILED');
+							claimed = true;
+						}
 						checkSignal(options.signal);
 						return multiple ? files : files[0];
 					}
 					catch (error) {
+						if (needsClaim && !claimed) {
+							// A failed discard can still be retried by the individual IDs.
+							await bridge('settlePick', [request, false], 'RELEASE_FAILED').catch(() => {});
+						}
 						return cleanupOutcome(ids, {status: 'rejected', reason: error});
 					}
 				}).then(function (result) {

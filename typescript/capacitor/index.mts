@@ -1,4 +1,3 @@
-import { Capacitor } from '@capacitor/core';
-import attach from './adapter.js';
+import entry from './index.js';
 
-export const Chooser = attach(Capacitor);
+export const Chooser = entry.Chooser;

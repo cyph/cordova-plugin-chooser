@@ -9,6 +9,7 @@ public final class CapacitorChooser: CAPPlugin, CAPBridgedPlugin {
 	public let pluginMethods: [CAPPluginMethod] = [
 		CAPPluginMethod(name: "pick", returnType: CAPPluginReturnPromise),
 		CAPPluginMethod(name: "cancelPick", returnType: CAPPluginReturnPromise),
+		CAPPluginMethod(name: "settlePick", returnType: CAPPluginReturnPromise),
 		CAPPluginMethod(name: "readFile", returnType: CAPPluginReturnPromise),
 		CAPPluginMethod(name: "cancelRead", returnType: CAPPluginReturnPromise),
 		CAPPluginMethod(name: "statFile", returnType: CAPPluginReturnPromise),
@@ -59,6 +60,7 @@ public final class CapacitorChooser: CAPPlugin, CAPBridgedPlugin {
 
 	@objc public func pick(_ call: CAPPluginCall) { engine.pick(command: command(call)) }
 	@objc public func cancelPick(_ call: CAPPluginCall) { engine.cancelPick(command: command(call)) }
+	@objc public func settlePick(_ call: CAPPluginCall) { engine.settlePick(command: command(call)) }
 	@objc public func readFile(_ call: CAPPluginCall) { engine.readFile(command: command(call)) }
 	@objc public func cancelRead(_ call: CAPPluginCall) { engine.cancelRead(command: command(call)) }
 	@objc public func statFile(_ call: CAPPluginCall) { engine.statFile(command: command(call)) }

@@ -35,6 +35,39 @@ test("CommonJS Chooser preserves an existing ESM Capacitor registry", (t) => {
 	assert.equal(result.status, 0, result.stderr);
 });
 
+test("ESM Chooser preserves an existing CommonJS Capacitor registry", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "chooser-capacitor-esm-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const module = join(directory, "core.mjs");
+	copyFileSync(require.resolve("@capacitor/core/dist/index.js"), module);
+	const result = spawnSync(
+		process.execPath,
+		[
+			"--input-type=module",
+			"--eval",
+			`
+		import assert from 'node:assert/strict';
+		import {createRequire, registerHooks} from 'node:module';
+		const require = createRequire(import.meta.url);
+		const {Capacitor, registerPlugin} = require('@capacitor/core');
+		registerPlugin('ExistingWebPlugin', {web: {}});
+		registerHooks({resolve(specifier, context, next) {
+			if (specifier === '@capacitor/core' && context.parentURL?.endsWith('/capacitor/index.mjs')) {
+				return {url: ${JSON.stringify(pathToFileURL(module).href)}, shortCircuit: true};
+			}
+			return next(specifier, context);
+		}});
+		const {Chooser} = await import('cordova-plugin-chooser/capacitor');
+		assert.equal(Capacitor.isPluginAvailable('ExistingWebPlugin'), true);
+		assert.equal(Capacitor.isPluginAvailable('Chooser'), true);
+		assert.equal(Chooser, require('cordova-plugin-chooser/capacitor').Chooser);
+	`,
+		],
+		{ cwd: root, encoding: "utf8" },
+	);
+	assert.equal(result.status, 0, result.stderr);
+});
+
 test("the ESM and CommonJS package entry points share Chooser in Node", () => {
 	const result = spawnSync(
 		process.execPath,

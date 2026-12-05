@@ -32,6 +32,8 @@ public final class CapacitorChooser extends Plugin {
 		}
 	}, PICKER_REQUEST_CODE);
 
+	@Override public void load() { engine.recoverCache(); }
+
 	private static final class Reply implements ChooserEngine.Reply {
 		private final PluginCall call;
 		Reply(PluginCall call) { this.call = call; }
@@ -61,6 +63,7 @@ public final class CapacitorChooser extends Plugin {
 		dispatch("pick", call);
 	}
 	@PluginMethod public void cancelPick(PluginCall call) { dispatch("cancelPick", call); }
+	@PluginMethod public void settlePick(PluginCall call) { dispatch("settlePick", call); }
 	@PluginMethod public void readFile(PluginCall call) { dispatch("readFile", call); }
 	@PluginMethod public void cancelRead(PluginCall call) { dispatch("cancelRead", call); }
 	@PluginMethod public void statFile(PluginCall call) { dispatch("statFile", call); }

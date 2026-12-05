@@ -24,6 +24,7 @@ class Chooser: CDVPlugin {
 
 	@objc(pick:) func pick(command: CDVInvokedUrlCommand) { engine.pick(command: bridge(command)) }
 	@objc(cancelPick:) func cancelPick(command: CDVInvokedUrlCommand) { engine.cancelPick(command: bridge(command)) }
+	@objc(settlePick:) func settlePick(command: CDVInvokedUrlCommand) { engine.settlePick(command: bridge(command)) }
 	@objc(readFile:) func readFile(command: CDVInvokedUrlCommand) { engine.readFile(command: bridge(command)) }
 	@objc(cancelRead:) func cancelRead(command: CDVInvokedUrlCommand) { engine.cancelRead(command: bridge(command)) }
 	@objc(statFile:) func statFile(command: CDVInvokedUrlCommand) { engine.statFile(command: bridge(command)) }

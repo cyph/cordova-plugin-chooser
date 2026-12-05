@@ -8,6 +8,51 @@ const tick = () => new Promise(setImmediate);
 const code = expected => error => error.code === expected;
 const plain = value => JSON.parse(JSON.stringify(value));
 
+test('a pending native copy is claimed before the public picker resolves', async () => {
+	let acknowledge, resolved = false;
+	const ref = {id: key, uri: 'file:///cache/' + key, name: 'sample.bin', mediaType: 'application/octet-stream', size: 3, awaitingClaim: true};
+	const chooser = loadChooser((ok, fail, service, action, args) => {
+		if (action === 'pick') {
+			assert.equal(args[0].acknowledge, true);
+			ok(ref);
+		}
+		else {
+			assert.equal(action, 'settlePick');
+			assert.equal(args[1], true);
+			acknowledge = ok;
+		}
+	});
+	const selection = chooser.getFile({maxFileSize: 3}).then(file => { resolved = true; return file; });
+	await tick();
+	assert.equal(resolved, false);
+	acknowledge();
+	assert.equal((await selection).id, key);
+});
+
+test('a pending copy is discarded on abort or failure to claim', async () => {
+	for (const abort of [true, false]) {
+		const controller = new AbortController();
+		const settlements = [], releases = [];
+		const ref = {id: key, uri: 'file:///cache/' + key, name: 'sample.bin', mediaType: 'application/octet-stream', size: 3, awaitingClaim: true};
+		const chooser = loadChooser((ok, fail, service, action, args) => {
+			if (action === 'pick') {
+				if (abort) controller.abort();
+				ok(ref);
+			}
+			else if (action === 'settlePick') {
+				settlements.push(args[1]);
+				fail({code: 'CACHE_FAILED', message: 'Unavailable transaction'});
+			}
+			else if (action === 'cancelPick') ok();
+			else if (action === 'releaseFile') { releases.push(args[0]); ok(); }
+			else throw new Error('Unexpected bridge action: ' + action);
+		});
+		await assert.rejects(chooser.getFile({maxFileSize: 3, signal: controller.signal}), code(abort ? 'CANCELLED' : 'CACHE_FAILED'));
+		assert.deepEqual(settlements, abort ? [false] : [true, false]);
+		assert.deepEqual(releases, [key]);
+	}
+});
+
 function fixture(bytes = Buffer.from('abc'), options = {}) {
 	const calls = [], reads = [], releases = [], pending = [], releasePending = [];
 	let releaseFailures = options.releaseFailures || 0;

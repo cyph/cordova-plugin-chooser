@@ -34,17 +34,19 @@ public class ChooserTransactionTest {
 		return file;
 	}
 
-	@Test public void successfulBatchPromotesOnlyAtCommitAndSurvivesBookkeepingRecovery() throws Exception {
+	@Test public void claimedBatchSurvivesFailedBookkeepingAndRecovery() throws Exception {
 		File cache = temporary.newFolder();
-		ChooserTransaction transaction = new ChooserTransaction(cache, ChooserTransaction.FILES);
+		Faults faults = new Faults();
+		ChooserTransaction transaction = new ChooserTransaction(cache, faults);
 		File source = write(transaction, 42);
 		File destination = transaction.destination(source);
 		assertFalse(destination.exists());
 		transaction.commit();
 		assertFalse(source.exists());
 		assertArrayEquals(new byte[]{42}, Files.readAllBytes(destination.toPath()));
-		// Simulate process exit after commit but before housekeeping removes the journal.
-		transaction.close();
+		faults.refuseDelete = new File(transaction.staging, "journal.claimed");
+		transaction.finishChecked(true);
+		assertTrue(faults.refuseDelete.isFile());
 		ChooserTransaction.recover(cache, ChooserTransaction.FILES);
 		assertFalse(transaction.staging.exists());
 		assertArrayEquals(new byte[]{42}, Files.readAllBytes(destination.toPath()));
@@ -170,16 +172,18 @@ public class ChooserTransactionTest {
 		assertTrue(new File(malformed.staging, "journal").exists());
 	}
 
-	@Test public void retryingAReportedIdRemovesTheStagedCopy() throws Exception {
+	@Test public void rollbackRetriesUnjournaledFilesByIdAfterOwnershipEnds() throws Exception {
 		File cache = temporary.newFolder();
-		Faults faults = new Faults();
-		ChooserTransaction.ensureRecovered(cache);
-		ChooserTransaction transaction = new ChooserTransaction(cache, faults);
+		ChooserTransaction transaction = new ChooserTransaction(cache, ChooserTransaction.FILES);
 		File staged = write(transaction, 1);
-		faults.refuseDelete = staged;
+		File blocked = new File(transaction.staging, "journal.tmp");
+		assertTrue(blocked.mkdir());
 		assertThrows(IOException.class, () -> transaction.finishChecked(false));
-		assertTrue(staged.exists());
-		faults.refuseDelete = null;
+		assertFalse(new File(transaction.staging, "journal").exists());
+		ChooserTransaction.ensureRecovered(cache);
+		assertThrows(IOException.class, () -> ChooserTransaction.release(cache, staged.getName()));
+		assertTrue(staged.isFile());
+		assertTrue(blocked.delete());
 		ChooserTransaction.release(cache, staged.getName());
 		assertFalse(staged.exists());
 		assertFalse(transaction.staging.exists());
@@ -190,7 +194,8 @@ public class ChooserTransactionTest {
 			ChooserTransaction writer = ChooserTransaction.begin(new File(args[0]));
 			File file = writer.create();
 			Files.write(file.toPath(), new byte[]{42});
-			System.out.println(file.getAbsolutePath());
+			writer.commit();
+			System.out.println(writer.destination(file).getAbsolutePath());
 			System.in.read();
 		}
 	}
@@ -207,12 +212,12 @@ public class ChooserTransactionTest {
 		try (BufferedReader output = new BufferedReader(new InputStreamReader(writer.getInputStream(), StandardCharsets.UTF_8))) {
 			String path = output.readLine();
 			assertNotNull(path);
-			File staged = new File(path);
-			ChooserTransaction.recover(cache, ChooserTransaction.FILES);
-			assertArrayEquals(new byte[]{42}, Files.readAllBytes(staged.toPath()));
+			File promoted = new File(path);
+			ChooserTransaction.begin(cache).finishChecked(false);
+			assertArrayEquals(new byte[]{42}, Files.readAllBytes(promoted.toPath()));
 			assertTrue(writer.destroyForcibly().waitFor(5, TimeUnit.SECONDS));
-			ChooserTransaction.recover(cache, ChooserTransaction.FILES);
-			assertFalse(staged.exists());
+			ChooserTransaction.begin(cache).finishChecked(false);
+			assertFalse(promoted.exists());
 		}
 		finally { if (writer.isAlive()) writer.destroyForcibly(); }
 	}

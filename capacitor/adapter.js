@@ -33,6 +33,10 @@ function attach(capacitor) {
     const chooser = createChooser((resolve, reject, _service, action, args) => {
         if (capacitor.getPlatform() === 'web') {
             // Dispatch synchronously so even the first click retains user activation.
+            if (action === 'settlePick') {
+                resolve();
+                return;
+            }
             web()[action](resolve, reject, args);
             return;
         }

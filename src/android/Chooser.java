@@ -21,6 +21,8 @@ public class Chooser extends CordovaPlugin {
 		}
 	}, 0);
 
+	@Override protected void pluginInitialize() { engine.recoverCache(); }
+
 	private static ChooserEngine.Reply reply(CallbackContext callback) {
 		return new ChooserEngine.Reply() {
 			public void pending() {

@@ -3,7 +3,7 @@ import createChooser = require('../www/chooser-core');
 import createBrowserPicker = require('../src/browser/chooser-web');
 
 type BrowserPicker = ReturnType<typeof createBrowserPicker>;
-type NativePicker = Record<keyof BrowserPicker, (options: {args: unknown[]}) => Promise<{value?: unknown}>>;
+type NativePicker = Record<keyof BrowserPicker | 'settlePick', (options: {args: unknown[]}) => Promise<{value?: unknown}>>;
 const attached = new WeakMap<CapacitorGlobal, ReturnType<typeof createChooser>>();
 
 function details(error: unknown): unknown {
@@ -36,6 +36,7 @@ function attach(capacitor: CapacitorGlobal) {
 	const chooser = createChooser((resolve, reject, _service, action, args) => {
 		if (capacitor.getPlatform() === 'web') {
 			// Dispatch synchronously so even the first click retains user activation.
+			if (action === 'settlePick') { resolve(); return; }
 			web()[action](resolve, reject, args);
 			return;
 		}

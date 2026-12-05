@@ -192,30 +192,38 @@ func staged(_ transaction: ChooserTransaction, _ value: UInt8) throws -> URL {
 }
 func exists(_ file: URL) -> Bool { return FileManager.default.fileExists(atPath: file.path) }
 
-// Recover committed bookkeeping without removing a reference that could have been delivered.
+// Recover failed bookkeeping after claiming a managed copy.
 do {
 	let cache = try newCache()
-	let transaction = try ChooserTransaction(cache: cache)
+	let operations = ChooserTransaction.Operations(move: { try manager.moveItem(at: $0, to: $1) }, remove: { file in
+		if file.lastPathComponent == "journal.claimed" { throw FixtureError.failed("injected bookkeeping failure") }
+		try manager.removeItem(at: file)
+	})
+	let transaction = try ChooserTransaction(cache: cache, operations: operations)
 	let source = try staged(transaction, 42)
 	let destination = try transaction.destination(for: source)
 	try require(!exists(destination), "staged file published before commit")
 	try transaction.commit()
 	try require(!exists(source) && exists(destination), "file not promoted")
+	try transaction.finishChecked(delivered: true)
+	try require(exists(transaction.staging.appendingPathComponent("journal.claimed")), "claim was not retained")
 	try ChooserTransaction.recover(in: cache)
 	let bytes = try Data(contentsOf: destination)
 	try require(bytes == Data([42]) && !exists(transaction.staging), "committed recovery removed reference")
 	try ChooserFiles.release(in: cache, id: destination.lastPathComponent)
 }
 
-// Initialization recovers an abandoned staging directory exactly once per cache per process.
+// Recovery skips active staging and revisits it after ownership ends.
 do {
 	let cache = try newCache()
 	let abandoned = try ChooserTransaction(cache: cache)
 	_ = try staged(abandoned, 1)
 	let active = try ChooserTransaction.begin(in: cache)
-	try require(!exists(abandoned.staging), "unjournaled copy survived recovery")
+	try require(exists(abandoned.staging), "recovery removed an active transaction")
+	abandoned.abandon()
 	let source = try staged(active, 2)
 	let another = try ChooserTransaction.begin(in: cache)
+	try require(!exists(abandoned.staging), "unjournaled copy survived recovery")
 	try require(exists(source), "initialization swept an active request")
 	active.finish(delivered: false)
 	another.finish(delivered: false)
@@ -238,8 +246,22 @@ do {
 	let secondDestination = try transaction.destination(for: second)
 	try rejects("promotion failure ignored") { try transaction.commit() }
 	try require(exists(firstDestination) && exists(second), "fixture did not stop between promotions")
+	transaction.abandon()
 	try ChooserTransaction.recover(in: cache)
 	try require(!exists(firstDestination) && !exists(secondDestination) && !exists(transaction.staging), "partial promotion not rolled back")
+}
+
+// The last promotion still belongs to the abandoned request until delivery is claimed.
+do {
+	let cache = try newCache()
+	let transaction = try ChooserTransaction.begin(in: cache)
+	let destination = try transaction.destination(for: staged(transaction, 42))
+	try transaction.commit()
+	try ChooserTransaction.recover(in: cache)
+	try require(exists(destination), "recovery removed a live pending copy")
+	transaction.abandon()
+	try ChooserTransaction.recover(in: cache)
+	try require(!exists(destination) && !exists(transaction.staging), "unclaimed copy survived recovery")
 }
 
 // Deletion failure must retain the journal and still attempt the rest of the batch.
@@ -329,6 +351,8 @@ do {
 	try manager.removeItem(at: destination)
 	try manager.createSymbolicLink(at: destination, withDestinationURL: foreign)
 	try Data(("chooser-1\npending\np:" + destination.lastPathComponent + "\n").utf8).write(to: linked.staging.appendingPathComponent("journal"))
+	malformed.abandon()
+	linked.abandon()
 	try ChooserTransaction.recover(in: cache)
 	let bytes = try Data(contentsOf: foreign)
 	try require(bytes == Data([99]), "recovery changed source")
@@ -512,6 +536,7 @@ do {
 	try importBatch.prepareTemporary()
 	try importBatch.releaseTemporary(first.lastPathComponent)
 	try require(!exists(first) && exists(second), "release removed a different temporary source")
+	importBatch.abandon()
 	try ChooserTransaction.recover(in: cache)
 	try require(!exists(second) && !exists(importBatch.staging), "recovery retained an interrupted photo import")
 }
@@ -699,7 +724,7 @@ do {
 	let transaction = try ChooserTransaction(cache: cache, operations: .init(move: { try manager.moveItem(at: $0, to: $1) }, remove: { _ in
 		throw FixtureError.failed("injected rollback deletion failure")
 	}))
-	_ = try staged(transaction, 1)
+	let source = try staged(transaction, 1)
 	let request = ChooserRequest(callback: "cleanup", accept: "*/*", mode: .copy, multiple: false, limit: 0)
 	request.attach(transaction)
 	request.signalCancel(reason: "signal")
@@ -709,7 +734,15 @@ do {
 	let reason = outcome?["reason"] as? [String: Any]
 	try require(outcome?["status"] as? String == "rejected" && reason?["code"] as? String == "CANCELLED" && reason?["reason"] as? String == "signal", "cleanup error lost cancellation outcome")
 	try require((request.cleanupError?["failures"] as? [[String: Any]])?.count == 1, "cleanup failure lost resource identity")
+	try require(!exists(transaction.staging.appendingPathComponent("journal")), "rollback wrote a new journal")
+	let blocked = transaction.staging.appendingPathComponent("journal.tmp", isDirectory: true)
+	try manager.createDirectory(at: blocked, withIntermediateDirectories: false)
 	try ChooserTransaction.recover(in: cache)
+	try rejects("release reported success with a staged copy still present") {
+		try ChooserTransaction.release(in: cache, id: source.lastPathComponent)
+	}
+	try manager.removeItem(at: blocked)
+	try ChooserTransaction.release(in: cache, id: source.lastPathComponent)
 	try require(!exists(transaction.staging), "failed cancellation cleanup was not recoverable")
 }
 
